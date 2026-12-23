@@ -1,0 +1,2 @@
+export TOOL_DIR="${TOOL_DIR}"
+export PDK_DIR="${PDK_DIR}"

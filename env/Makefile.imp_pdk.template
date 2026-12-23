@@ -1,0 +1,218 @@
+## ****************************************************************************
+## ****************************************************************************
+## Copyright SoC Design Research Group, All rights reserved.    
+## Electronics and Telecommunications Research Institute (ETRI)
+##
+## THESE DOCUMENTS CONTAIN CONFIDENTIAL INFORMATION AND KNOWLEDGE 
+## WHICH IS THE PROPERTY OF ETRI. NO PART OF THIS PUBLICATION IS 
+## TO BE USED FOR ANY OTHER PURPOSE, AND THESE ARE NOT TO BE 
+## REPRODUCED, COPIED, DISCLOSED, TRANSMITTED, STORED IN A RETRIEVAL 
+## SYSTEM OR TRANSLATED INTO ANY OTHER HUMAN OR COMPUTER LANGUAGE, 
+## IN ANY FORM, BY ANY MEANS, IN WHOLE OR IN PART, WITHOUT THE 
+## COMPLETE PRIOR WRITTEN PERMISSION OF ETRI.
+## ****************************************************************************
+## 2019-04-15
+## Kyuseung Han (han@etri.re.kr)
+## ****************************************************************************
+## ****************************************************************************
+
+include ${RVX_RELEASE_HOME}/rvx_config_path.mh
+
+TEMPLATE_FILE = ${CHIP_GAUGE_HOME}/env/Makefile.imp_pdk.template
+TEMPLATE_CONFIG = "${TEMPLATE_CONFIG}"
+include ${RVX_UTIL_HOME}/template_makefile.mh
+
+PLATFORM_DIR ?= $(abspath ${CURDIR}/..)
+PLATFORM_NAME = "${PLATFORM_NAME}"
+TARGET_IMP_CLASS="${TARGET_IMP_CLASS}"
+
+
+ORIGINAL_FILE_LIST=./Makefile ./.gitignore ./set_path.mh ./set_sim_env.mh ./rvx_each.mh ./${PLATFORM_NAME}.xml ./imp_result ./power_result $(wildcard ./*.json) ${POWER_STA_TCL}
+include ${RVX_UTIL_HOME}/distclean.mh
+
+ENGINE_WS=${PLATFORM_DIR}/..
+
+# Only <PLATFORM>_RTL is synthesized. PLLs, system RAMs and pads are outside of it: they stay
+# behavioral in the gate-level simulation and are NOT included in the area and the power.
+toupper = $(shell echo $(1) | tr a-z A-Z)
+SYN_TOP := $(call toupper,${PLATFORM_NAME})_RTL
+TOP_MODULE ?= $(call toupper,${PLATFORM_NAME})_SIM
+
+SYN_DIR = ${CURDIR}/imp_result/syn
+SIM_DIR = ${CURDIR}/imp_result/sim
+POWER_DIR = ${CURDIR}/power_result
+SDC_FILE = ${SYN_DIR}/${SYN_TOP}.sdc
+SYN_MEMORY_MODULE_LIST ?= ERVP_MEMORY_CELL_1R1W
+# net that the testbench refers to
+SYN_KEEP_LIST ?= app_finished
+# e.g. SYN_OPTION=--flatten
+SYN_OPTION ?=
+
+PDK_DIR ?= ${CHIP_GAUGE_HOME}/pdk
+YOSYS_CMD ?= ${CHIP_GAUGE_HOME}/tool/env/bin/yosys
+STA_CMD ?= ${CHIP_GAUGE_HOME}/tool/env/bin/sta
+# SYN_TOOL (yosys, dc), STA_TOOL (opensta, pt), DC_CMD (dc_path) and PT_CMD (pt_path) from ${CHIP_GAUGE_HOME}/.chip_gauge_tool_config
+# only: override, so that a variable given to make does not choose another tool
+TOOL_CONFIG_FILE = ${CHIP_GAUGE_HOME}/.chip_gauge_tool_config
+TOOL_CONFIG_VAR := $(shell ${PYTHON3_CMD} ${CHIP_GAUGE_HOME}/env/tool_config.py -op make -file ${TOOL_CONFIG_FILE})
+$(if ${TOOL_CONFIG_VAR},,$(error [FAIL] ${TOOL_CONFIG_FILE} is wrong: fix it, or remove it for the default))
+$(foreach x,${TOOL_CONFIG_VAR},$(eval override ${x}))
+
+##############
+# simulation #
+##############
+
+# the testbench, and the models of PLLs and system RAMs
+SIM_SRC_DIR_LIST += ${SIM_DIR}/src
+SIM_INC_DIR_LIST += ./include
+
+COMPILE_DEFINE += FAST_APP_LOAD
+COMPILE_DEFINE += DUMP_ENABLE
+COMPILE_DEFINE += DISABLE_SPI_FLASH
+
+-include ./set_path.mh
+-include ./set_sim_env.mh
+include ${PLATFORM_DIR}/arch/rtl/env/set_sim_env.mh
+-include ${PLATFORM_DIR}/user/env/set_sim_env.mh
+include ${RVX_HWLIB_BASIC_HOME}/lib_rtl/env/set_sim_env.mh
+include ${RVX_HWLIB_BASIC_HOME}/lib_sim/env/set_sim_env.mh
+
+# compiled last, so that the netlist replaces the RTL module of the same name
+SIM_SRC_DIR_LIST += ${SYN_DIR}/cells.v ${SYN_DIR}/memory.v ${SYN_DIR}/${SYN_TOP}.v
+
+# line debugging (-lin), a default of simulate_rtl.py, makes a netlist about 40 times slower
+ifneq ($(filter xcelium ncsim,${RTL_SIMULATOR}),)
+RTL_COMPILE_OPTION ?= -message -sv
+endif
+
+include ${RVX_DEVKIT_HOME}/makefile/compile_hdl.mh
+# buttons of "make gui"
+MAKEFILE_USER_CMD_LIST = copy_rtl syn_gate timing report power_config power analyze_power clean_power all
+GUI_CMD_PARA_LIST = clean_power:JSON all:JSON syn_gate:JSON power_config:JSON power:JSON analyze_power:JSON
+include ${RVX_DEVKIT_HOME}/makefile/simulate_app.mh
+RUN_APP_CMD_LIST += power power_init analyze_power analyze_power_init
+
+# without the netlist, RTL would be simulated instead
+__compile_rtl: check_netlist check_testbench
+
+check_testbench:
+	@test -d ${SIM_DIR}/src || make --no-print-directory testbench
+
+# as make sim_rtl of the platform, but here
+testbench:
+	@mkdir -p ${CURDIR}/imp_result
+	@${PYTHON3_CMD} ${RVX_DEVKIT_HOME}/engine/rvx_unified_engine.py -ws ${ENGINE_WS} -cmd platform.sim_rtl_syn -p ${PLATFORM_NAME} -imp_dir ${SIM_DIR} -log ${ENGINE_LOG_DIR}
+
+check_netlist:
+	@test -f ${SYN_DIR}/${SYN_TOP}.v || (echo "[FAIL] no netlist: run make syn_gate first"; exit 1)
+
+#############
+# synthesis #
+#############
+
+# cells of the PDK come first: the first definition of a module is used
+SYN_SRC_LIST = ${CHIP_GAUGE_HOME}/hwlib_pdk/${TARGET_IMP_CLASS}/rtl/src $(SRC_FILE_LIST) $(SRC_DIR_LIST) $(LIB_DIR_LIST)
+SYN_SRC_LIST += ${RVX_HWLIB_BASIC_HOME}/lib_sim/misc/src ${RVX_HWLIB_BASIC_HOME}/lib_sim/memory/src
+
+ANALYZE_CMD = ${PYTHON3_CMD} ${CHIP_GAUGE_HOME}/env/analyze_power.py -tool ${STA_TOOL} -sta ${STA_CMD} -pt ${PT_CMD} -pdk ${TARGET_IMP_CLASS} -pdk_dir ${PDK_DIR} -top ${SYN_TOP} -sdc ${SDC_FILE} -o ${SYN_DIR}
+
+# a public PDK is downloaded, and a private one is copied: make install_pdk PDK_SOURCE_DIR=<dir that has the original PDKs>
+install_pdk:
+	@if grep -q "<access>public</access>" ${CHIP_GAUGE_HOME}/imp_class/${TARGET_IMP_CLASS}/*.xml; then \
+		make --no-print-directory -C ${CHIP_GAUGE_HOME} ${TARGET_IMP_CLASS}.install_pdk; \
+	elif [ -z "$(PDK_SOURCE_DIR)" ] && [ -d ${PDK_DIR}/${TARGET_IMP_CLASS} ]; then \
+		echo "${TARGET_IMP_CLASS} is private and copied already: ${PDK_DIR}/${TARGET_IMP_CLASS}"; \
+	else \
+		make --no-print-directory -C ${CHIP_GAUGE_HOME} ${TARGET_IMP_CLASS}.copy_pdk; \
+	fi
+
+# synthesis reads only this copy, so it does not follow later changes of the originals: make copy_rtl again for them
+RTL_DIR = ${SYN_DIR}/rtl
+
+copy_rtl:
+	@${PYTHON3_CMD} ${RVX_DEVKIT_HOME}/engine/rvx_unified_engine.py -ws ${ENGINE_WS} -cmd imp_fpga.info -p ${PLATFORM_NAME} -tic ${TARGET_IMP_CLASS} -imp_dir ${CURDIR} -log ${ENGINE_LOG_DIR}
+	@${PYTHON3_CMD} ${CHIP_GAUGE_HOME}/env/generate_sdc.py -i ${PLATFORM_DIR}/arch/xml/imp_dependent.xml -o ${SDC_FILE}
+	@${PYTHON3_CMD} ${CHIP_GAUGE_HOME}/env/synthesize_rtl.py -op copy -pdk ${TARGET_IMP_CLASS} -pdk_dir ${PDK_DIR} -top ${SYN_TOP} -source ${SYN_SRC_LIST} -include $(INC_DIR_LIST) ./include -o ${SYN_DIR}
+	@make --no-print-directory testbench
+
+# the first synthesis copies by itself; JSON=<file> of "make power_config" says whether to flatten
+syn_gate:
+	@test -f ${RTL_DIR}/source_list.txt || make --no-print-directory copy_rtl
+	@echo "RTL: ${RTL_DIR}, copied at $$(date -r ${RTL_DIR}/source_list.txt '+%F %T')"
+	@option="$(if ${JSON},$$(${POWER_CONFIG_CMD} -op syn_option))" || exit 1; \
+	${PYTHON3_CMD} ${CHIP_GAUGE_HOME}/env/synthesize_rtl.py -op synthesize -tool ${SYN_TOOL} -yosys ${YOSYS_CMD} -dc ${DC_CMD} -pdk ${TARGET_IMP_CLASS} -pdk_dir ${PDK_DIR} -top ${SYN_TOP} -source ${RTL_DIR}/src -include ${RTL_DIR}/include -sdc ${SDC_FILE} -memory_module ${SYN_MEMORY_MODULE_LIST} -keep ${SYN_KEEP_LIST} -o ${SYN_DIR} $${option} ${SYN_OPTION}
+	@make --no-print-directory timing
+
+timing:
+	@${ANALYZE_CMD} -op timing
+
+report:
+	@${PYTHON3_CMD} ${CHIP_GAUGE_HOME}/env/synthesize_rtl.py -op report -pdk ${TARGET_IMP_CLASS} -pdk_dir ${PDK_DIR} -top ${SYN_TOP} -o ${SYN_DIR}
+
+#########
+# power #
+#########
+
+# activity is recorded from the start signal (from time 0 if it is empty) to the end signal
+export POWER_SCOPE ?= ${TOP_MODULE}.i_platform.i_rtl
+export POWER_START_SIGNAL ?= ${TOP_MODULE}.pjtag_rfinished
+export POWER_END_SIGNAL ?= ${TOP_MODULE}.app_finished
+# ns to skip after the start signal
+export POWER_START_DELAY ?= 0
+# ns to record at most (no limit if it is empty)
+export POWER_DURATION ?=
+# results: ${POWER_DIR}/${POWER_NAME}/saif and report; the name is that of the JSON file, or app.<app> without it
+POWER_NAME ?=
+POWER_RESULT_DIR = ${POWER_DIR}/$(or ${POWER_NAME},app.$(*))
+# RTL module to report (all if it is empty)
+POWER_TOP ?=
+# levels of the hierarchy to report (0: only the total, all: every level)
+POWER_DEPTH ?= 1
+# modules below this percentage of the total are not reported
+POWER_MIN_PERCENT ?= 0
+# commands of STA_TOOL to run before the power analysis, e.g. set_load, set_power_activity
+POWER_STA_TCL ?=
+
+# JSON file that says what to measure and how, e.g. make power JSON=boot.json; it may be left out if there is only one
+JSON ?=
+POWER_CONFIG_CMD = ${PYTHON3_CMD} ${CHIP_GAUGE_HOME}/env/power_config.py $(if ${JSON},-i ${JSON}) -app ${APP_LIST} -syn_top ${SYN_TOP} -syn_dir ${SYN_DIR} -power_dir ${POWER_DIR}
+
+power_config:
+	@${PYTHON3_CMD} ${CHIP_GAUGE_HOME}/env/run_power_config_gui.py $(if ${JSON},-i ${JSON}) -app ${APP_LIST} -syn_info ${SYN_DIR}/synthesis.json -syn_top ${SYN_TOP} -util ${RVX_DEVKIT_HOME}/util --detach
+
+power analyze_power clean_power:
+	@${POWER_CONFIG_CMD} -op $@
+
+# from the synthesis to the power report, without the old result (power includes analyze_power); the RTL copy is not renewed, see copy_rtl
+ALL_JSON = $(or ${JSON},$(if $(filter 1,$(words $(wildcard *.json))),$(wildcard *.json)))
+
+all:
+	@${POWER_CONFIG_CMD} -op syn_option > /dev/null
+	@make --no-print-directory clean_power JSON=${ALL_JSON}
+	@make --no-print-directory syn_gate JSON=${ALL_JSON}
+	@make --no-print-directory power JSON=${ALL_JSON}
+
+# the targets below do not read the JSON file
+
+# <app>            : gate-level simulation
+# <app>.power      : gate-level simulation and power analysis (xcelium only), after the application load as <app>.debug
+# <app>.power_init : the same from time 0, including the reset and the application load, as <app>.debug_init
+$(addsuffix .power, ${APP_LIST}):%.power: check_testbench clean %.clean
+	@rm -rf ${POWER_RESULT_DIR}/saif ${POWER_RESULT_DIR}/report
+	@mkdir -p ${POWER_RESULT_DIR}/saif ${POWER_RESULT_DIR}/report
+	@cp -f ${CHIP_GAUGE_HOME}/env/power_sim.tcl ./run.tcl
+	@POWER_SAIF_FILE=${POWER_RESULT_DIR}/saif/activity.saif RTL_ELABORATE_OPTION="-access +r -timescale 1ns/100ps -ntcnotchks -message" make --no-print-directory run APP_NAME=$(*) BUILD_MODE=${BUILD_MODE}
+	@cp -f ./xmsim.log ${POWER_RESULT_DIR}/saif/
+	@rm -f ./run.tcl
+	@make --no-print-directory $(*).analyze_power
+
+$(addsuffix .analyze_power, ${APP_LIST}):%.analyze_power:
+	@${ANALYZE_CMD} -op power -activity ${POWER_RESULT_DIR}/saif/activity.saif -scope $(subst .,/,${POWER_SCOPE}) -report ${POWER_RESULT_DIR}/report $(if ${POWER_TOP},-module ${POWER_TOP}) -depth ${POWER_DEPTH} -min_percent ${POWER_MIN_PERCENT} $(if ${POWER_STA_TCL},-tcl ${POWER_STA_TCL})
+
+$(addsuffix .power_init, ${APP_LIST}):%.power_init:
+	@make --no-print-directory $(*).power POWER_START_SIGNAL= POWER_START_DELAY=0 POWER_NAME=app.$(*).init BUILD_MODE=${BUILD_MODE}
+
+$(addsuffix .analyze_power_init, ${APP_LIST}):%.analyze_power_init:
+	@make --no-print-directory $(*).analyze_power POWER_NAME=app.$(*).init
+
+.PHONY: all clean_power ${APP_LIST} install_pdk check_netlist check_testbench testbench copy_rtl syn_gate timing report power_config power analyze_power

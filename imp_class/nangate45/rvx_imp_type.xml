@@ -1,0 +1,21 @@
+<?xml version="1.0" ?>
+<rvx>
+  <imp_class_list>
+    <imp_class>
+      <name>nangate45</name>
+      <display_name>Nangate 45nm</display_name>
+      <type>pdk</type>
+      <access>public</access>
+      <pdk_info>
+        <liberty>lib/NangateOpenCellLibrary_typical.lib</liberty>
+        <techmap>cells_latch.v</techmap>
+        <tie_high>LOGIC1_X1 Z</tie_high>
+        <tie_low>LOGIC0_X1 Z</tie_low>
+        <driving_cell>BUF_X1</driving_cell>
+        <output_load_ff>3.898</output_load_ff>
+        <!-- physical-only and scan cells: this flow has neither layout nor DFT -->
+        <dont_use>TAPCELL_X1 FILLCELL_* ANTENNA_X1 SDFF* CLKGATETST_* TBUF_* TINV_* TLAT_*</dont_use>
+      </pdk_info>
+    </imp_class>
+  </imp_class_list>
+</rvx>

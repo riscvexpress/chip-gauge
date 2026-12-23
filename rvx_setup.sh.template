@@ -1,0 +1,1 @@
+export CHIP_GAUGE_HOME="${CURDIR}"
